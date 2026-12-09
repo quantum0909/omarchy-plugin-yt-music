@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+import sys
+import os
+import json
+import re
+import hashlib
+import time
+import subprocess
+import urllib.request
+import urllib.parse
+import shutil
+
+PREF_PATH = os.path.expanduser("~/.config/omarchy-yt-music/preferences.json")
+OLD_PREF_PATH = os.path.expanduser("~/.config/omarchy-yandex-music/preferences.json")
+LYRICS_CACHE_DIR = os.path.expanduser("~/.cache/omarchy-music-lyrics")
+QUEUE_CACHE_FILE = "/tmp/ytm_queue.json"
+YTM_API_BASE = "http://127.0.0.1:37284"
+
+DEFAULT_PREFS = {
+    "showControls": True,
+    "showArtist": True,
+    "showTitle": True,
+    "showCover": True,
+    "coverShape": "rounded",
+    "showProgress": True,
+    "barWidth": "normal",
+    "longTitleMode": "scroll",
+    "notifications": "off"
+}
+
+def get_ytm_video_enabled():
+    cfg_path = os.path.expanduser("~/.config/YouTube Music/config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            vt = cfg.get("plugins", {}).get("video-toggle", {})
+            if vt.get("mode") == "force-song" or vt.get("hideVideo", False) or vt.get("forceHide", False):
+                return False
+            return True
+        except Exception:
+            pass
+    return False
+
+def set_ytm_video_enabled(enabled):
+    cfg_path = os.path.expanduser("~/.config/YouTube Music/config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            plugins = cfg.setdefault("plugins", {})
+            vt = plugins.setdefault("video-toggle", {})
+            vt["enabled"] = True
+            if enabled:
+                vt["mode"] = "custom"
+                vt["hideVideo"] = False
+                vt["forceHide"] = False
+            else:
+                vt["mode"] = "force-song"
+                vt["hideVideo"] = True
+                vt["forceHide"] = True
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=4)
+        except Exception:
+            pass
+
+def load_preferences():
+    prefs = dict(DEFAULT_PREFS)
+    target = PREF_PATH if os.path.exists(PREF_PATH) else OLD_PREF_PATH
+    if os.path.exists(target):
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                prefs.update(json.load(f))
+        except Exception:
+            pass
+    prefs["enableVideo"] = get_ytm_video_enabled()
+    return prefs
+
+def save_preferences(prefs):
+    os.makedirs(os.path.dirname(PREF_PATH), exist_ok=True)
+    if "enableVideo" in prefs:
+        set_ytm_video_enabled(bool(prefs["enableVideo"]))
+    with open(PREF_PATH, "w", encoding="utf-8") as f:
+        json.dump(prefs, f, indent=2)
+
+def ping_activity():
+    try:
+        req = urllib.request.Request(f"{YTM_API_BASE}/api/activity", data=b"{}", headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=0.2)
+    except Exception:
+        pass
+
+MPRIS_CACHE_FILE = "/tmp/.omarchy_mpris_cache"
+
+def is_player_alive(name):
+    try:
+        subprocess.check_call(
+            ["busctl", "--user", "call", name, "/org/mpris/MediaPlayer2",
+             "org.freedesktop.DBus.Properties", "Get", "ss",
+             "org.mpris.MediaPlayer2.Player", "PlaybackStatus"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.3
+        )
+        return True
+    except Exception:
+        return False
+
+def find_mpris_player():
+    now = time.time()
+    # 1. Fast-path check: is cached player still alive and within 5s TTL?
+    if os.path.exists(MPRIS_CACHE_FILE):
+        try:
+            with open(MPRIS_CACHE_FILE, "r") as f:
+                parts = f.read().strip().split(":", 1)
+            if len(parts) == 2:
+                ts, cached = float(parts[0]), parts[1]
+                if now - ts < 5.0 and is_player_alive(cached):
+                    return cached
+            elif len(parts) == 1 and is_player_alive(parts[0]):
+                return parts[0]
+        except Exception:
+            pass
+
+    # 2. Fallback: full bus scan
+    try:
+        lines = subprocess.check_output(["busctl", "--user", "list"], timeout=1.5).decode().splitlines()
+    except Exception:
+        return None
+    ytm_players = []
+    brave_players = []
+    other_players = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].startswith("org.mpris.MediaPlayer2."):
+            name = parts[0]
+            if "omarchy_yandex_music" in name:
+                continue
+            proc = parts[2].lower()
+            lower_name = name.lower()
+            if "youtube" in proc or "youtube" in lower_name:
+                ytm_players.append(name)
+            elif "chromium" in lower_name and ("youtube" in proc or proc == "youtube-music"):
+                ytm_players.append(name)
+            elif "brave" in proc or "brave" in lower_name:
+                brave_players.append(name)
+            else:
+                other_players.append(name)
+
+    chosen = None
+    if ytm_players:
+        chosen = ytm_players[0]
+    elif brave_players:
+        chosen = brave_players[0]
+    elif other_players:
+        chosen = other_players[0]
+
+    if chosen:
+        try:
+            with open(MPRIS_CACHE_FILE, "w") as f:
+                f.write(f"{now}:{chosen}")
+        except Exception:
+            pass
+    return chosen
+
+def fetch_ytm_queue():
+    if os.path.exists(QUEUE_CACHE_FILE):
+        try:
+            mtime = os.path.getmtime(QUEUE_CACHE_FILE)
+            if time.time() - mtime < 300:
+                with open(QUEUE_CACHE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if data.get("queueTracks"):
+                        return data
+        except Exception:
+            pass
+    return None
+
+def get_status():
+    player = find_mpris_player()
+    prefs = load_preferences()
+    is_ytm = player and ("youtube" in player.lower() or "chromium" in player.lower())
+    
+    base = {
+        "version": "1.0.0",
+        "authenticated": True,
+        "connecting": False,
+        "authPending": False,
+        "authUrl": "",
+        "authCode": "",
+        "error": "",
+        "playing": False,
+        "loading": False,
+        "loadingKind": "",
+        "loadingStage": "",
+        "title": "",
+        "trackId": "",
+        "artist": "",
+        "album": "",
+        "artUrl": "",
+        "artistId": "",
+        "artists": [],
+        "queueName": "YouTube Music" if is_ytm else "Brave Player",
+        "artistBrowseName": "",
+        "libraryBrowseName": "",
+        "libraryPlaylistKind": "",
+        "libraryEditable": False,
+        "libraryTotal": 0,
+        "libraryHasMore": False,
+        "libraryLoadingMore": False,
+        "libraryFromCache": False,
+        "position": 0.0,
+        "positionObservedAt": 0.0,
+        "duration": 0.0,
+        "stopped": True,
+        "volume": 100,
+        "muted": False,
+        "liked": False,
+        "disliked": False,
+        "restoring": False,
+        "preferences": prefs,
+        "playlists": [],
+        "network": {
+            "checking": False,
+            "available": True,
+            "latencyMs": 0,
+            "serviceAvailable": True,
+            "region": "global",
+            "checkedAt": 0,
+            "error": ""
+        },
+        "queueRevision": 1,
+        "libraryRevision": 0,
+        "libraryHubRevision": 0,
+        "catalogRevision": 0,
+        "collectionRevision": 0,
+        "searchResults": [],
+        "queueTracks": [],
+        "queueIndex": 0,
+        "queueCount": 0
+    }
+
+    if not player:
+        return base
+
+    try:
+        raw = subprocess.check_output([
+            "busctl", "--user", "--json=pretty", "call", player,
+            "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s",
+            "org.mpris.MediaPlayer2.Player"
+        ], timeout=2).decode()
+        data = json.loads(raw)["data"][0]
+        meta = data.get("Metadata", {}).get("data", {})
+
+        title = str(meta.get("xesam:title", {}).get("data", ""))
+        artists = meta.get("xesam:artist", {}).get("data", [])
+        if isinstance(artists, list):
+            artist = ", ".join(str(a) for a in artists)
+        else:
+            artist = str(artists)
+        album = str(meta.get("xesam:album", {}).get("data", ""))
+        art_url = str(meta.get("mpris:artUrl", {}).get("data", ""))
+        track_id = str(meta.get("mpris:trackid", {}).get("data", ""))
+
+        length_us = meta.get("mpris:length", {}).get("data", 0)
+        pos_us = data.get("Position", {}).get("data", 0)
+        status = str(data.get("PlaybackStatus", {}).get("data", "Stopped"))
+        vol = float(data.get("Volume", {}).get("data", 1.0))
+
+        duration = float(length_us) / 1_000_000.0 if length_us else 0.0
+        position = float(pos_us) / 1_000_000.0 if pos_us else 0.0
+        is_playing = (status == "Playing")
+
+        # Stable track ID based on title and artist if MPRIS gave temporary ID
+        clean_track_id = hashlib.md5(f"{artist}:{title}".encode()).hexdigest()[:12] if title else track_id
+
+        base.update({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "artUrl": art_url,
+            "trackId": clean_track_id,
+            "artists": [{"id": "1", "name": artist}] if artist else [],
+            "duration": duration,
+            "position": position,
+            "positionObservedAt": position,
+            "playing": is_playing,
+            "stopped": (status == "Stopped"),
+            "volume": int(round(vol * 100)),
+            "muted": (vol == 0.0)
+        })
+
+        # Fetch Rich Queue from YouTube Music
+        queue_info = fetch_ytm_queue()
+        if queue_info and queue_info.get("queueTracks"):
+            base["queueTracks"] = queue_info["queueTracks"]
+            base["queueIndex"] = queue_info.get("queueIndex", 1)
+            base["queueCount"] = queue_info.get("queueCount", len(base["queueTracks"]))
+            # Derive a queue revision so QML detects updates
+            rev_hash = hashlib.md5(f"{base['queueIndex']}:{base['queueCount']}:{title}".encode()).hexdigest()[:8]
+            base["queueRevision"] = int(rev_hash, 16) % 1000000 + 1
+        elif title:
+            # Fallback single item queue
+            base["queueTracks"] = [{
+                "index": 0,
+                "trackId": clean_track_id or "1",
+                "title": title,
+                "artist": artist,
+                "artists": [{"id": "1", "name": artist}] if artist else [],
+                "album": album,
+                "duration": duration,
+                "artUrl": art_url,
+                "liked": False
+            }]
+            base["queueCount"] = 1
+            base["queueIndex"] = 1
+
+    except Exception as exc:
+        base["error"] = str(exc)
+    return base
+
+def run_player_action(method):
+    ping_activity()
+    player = find_mpris_player()
+    if not player:
+        if method in ("Play", "PlayPause", "pause", "toggle"):
+            focus_or_launch()
+        return
+    try:
+        subprocess.run([
+            "busctl", "--user", "call", player,
+            "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method
+        ], timeout=2, check=False)
+    except Exception:
+        pass
+
+def seek_player(seconds):
+    ping_activity()
+    player = find_mpris_player()
+    if not player:
+        return
+    try:
+        raw = subprocess.check_output([
+            "busctl", "--user", "--json=pretty", "call", player,
+            "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s",
+            "org.mpris.MediaPlayer2.Player"
+        ], timeout=2).decode()
+        meta = json.loads(raw)["data"][0].get("Metadata", {}).get("data", {})
+        track_id = str(meta.get("mpris:trackid", {}).get("data", "")) or "/org/mpris/MediaPlayer2/CurrentTrack"
+        pos_us = int(float(seconds) * 1_000_000)
+        subprocess.run([
+            "busctl", "--user", "call", player,
+            "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+            "SetPosition", "ox", track_id, str(pos_us)
+        ], timeout=2, check=False)
+    except Exception:
+        pass
+
+def set_volume(percent):
+    player = find_mpris_player()
+    if not player:
+        return
+    try:
+        vol = max(0.0, min(1.0, float(percent) / 100.0))
+        subprocess.run([
+            "busctl", "--user", "set-property", player,
+            "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+            "Volume", "d", str(vol)
+        ], timeout=2, check=False)
+    except Exception:
+        pass
+
+def toggle_mute():
+    player = find_mpris_player()
+    if not player:
+        return
+    try:
+        status = get_status()
+        if status.get("muted"):
+            set_volume(80)
+        else:
+            set_volume(0)
+    except Exception:
+        pass
+
+def play_queue_index(index_str):
+    ping_activity()
+    try:
+        idx = int(index_str)
+        req = urllib.request.Request(
+            f"{YTM_API_BASE}/api/play-queue",
+            data=json.dumps({"index": idx}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=1.0) as res:
+            pass
+    except Exception:
+        pass
+    # Also trigger Play via MPRIS just in case
+    run_player_action("Play")
+
+def parse_lrc_lines(lrc_text):
+    lines = []
+    # Pattern: [mm:ss.xx] text
+    pattern = re.compile(r"^\[(\d+):(\d+(?:\.\d+)?)\](.*)$")
+    for raw_line in lrc_text.splitlines():
+        raw_line = raw_line.strip()
+        match = pattern.match(raw_line)
+        if match:
+            minutes = int(match.group(1))
+            seconds = float(match.group(2))
+            text = match.group(3).strip()
+            total_sec = round(minutes * 60 + seconds, 2)
+            lines.append({"time": total_sec, "text": text})
+    return lines
+
+def clean_track_query(track_name):
+    # Remove features, official audio tags, remix tags for clean lookup
+    cleaned = re.sub(r"\(.*?(?:official|audio|video|lyrics|hd|4k).*?\)", "", track_name, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[.*?(?:official|audio|video|lyrics|hd|4k).*?\]", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+def fetch_lyrics(force=False):
+    status = get_status()
+    track_id = status.get("trackId") or ""
+    title = status.get("title") or ""
+    artist = status.get("artist") or ""
+    duration = status.get("duration") or 0.0
+
+    empty_res = {
+        "trackId": track_id,
+        "loading": False,
+        "available": False,
+        "synced": False,
+        "format": "",
+        "writers": [],
+        "lines": [],
+        "error": "Lyrics unavailable for this track"
+    }
+
+    if not title:
+        return empty_res
+
+    os.makedirs(LYRICS_CACHE_DIR, exist_ok=True)
+    cache_key = hashlib.md5(f"{artist}:{title}".encode("utf-8")).hexdigest()
+    cache_path = os.path.join(LYRICS_CACHE_DIR, f"{cache_key}.json")
+
+    if not force and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+                cached["trackId"] = track_id
+                return cached
+        except Exception:
+            pass
+
+    clean_artist = artist.split(",")[0].split("&")[0].split("feat")[0].strip()
+    clean_title = clean_track_query(title)
+
+    # 1. Try LRCLIB exact get
+    params = urllib.parse.urlencode({
+        "track_name": clean_title,
+        "artist_name": clean_artist,
+        "duration": int(duration) if duration > 0 else 0
+    })
+    url = f"https://lrclib.net/api/get?{params}"
+
+    lrc_data = None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "OmarchyMusic/1.0"})
+        with urllib.request.urlopen(req, timeout=3.0) as res:
+            lrc_data = json.loads(res.read().decode())
+    except Exception:
+        pass
+
+    # 2. Try LRCLIB search fallback
+    if not lrc_data or (not lrc_data.get("syncedLyrics") and not lrc_data.get("plainLyrics")):
+        search_query = f"{clean_title} {clean_artist}".strip()
+        search_url = f"https://lrclib.net/api/search?{urllib.parse.urlencode({'q': search_query})}"
+        try:
+            req = urllib.request.Request(search_url, headers={"User-Agent": "OmarchyMusic/1.0"})
+            with urllib.request.urlopen(req, timeout=3.0) as res:
+                results = json.loads(res.read().decode())
+                if results and isinstance(results, list):
+                    lrc_data = results[0]
+        except Exception:
+            pass
+
+    # Process LRCLIB result
+    if lrc_data:
+        synced = lrc_data.get("syncedLyrics")
+        plain = lrc_data.get("plainLyrics")
+        if synced:
+            lines = parse_lrc_lines(synced)
+            if lines:
+                out = {
+                    "trackId": track_id,
+                    "loading": False,
+                    "available": True,
+                    "synced": True,
+                    "format": "lrc",
+                    "writers": [],
+                    "lines": lines,
+                    "error": ""
+                }
+                try:
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        json.dump(out, f)
+                except Exception:
+                    pass
+                return out
+
+        if plain:
+            lines = [{"time": -1, "text": line} for line in plain.splitlines() if line.strip()]
+            if lines:
+                out = {
+                    "trackId": track_id,
+                    "loading": False,
+                    "available": True,
+                    "synced": False,
+                    "format": "txt",
+                    "writers": [],
+                    "lines": lines,
+                    "error": ""
+                }
+                try:
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        json.dump(out, f)
+                except Exception:
+                    pass
+                return out
+
+    return empty_res
+
+def search_yt(query):
+    if not query.strip():
+        return []
+    cmd = ["yt-dlp", f"ytsearch6:{query}", "--dump-json", "--flat-playlist"]
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=6).decode()
+        results = []
+        for line in out.splitlines():
+            if not line.strip(): continue
+            try:
+                data = json.loads(line)
+                vid = data.get("id")
+                results.append({
+                    "id": vid,
+                    "title": data.get("title", ""),
+                    "artist": data.get("uploader", "") or data.get("channel", ""),
+                    "duration": data.get("duration", 0),
+                    "artUrl": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else ""
+                })
+            except Exception:
+                pass
+        return results
+    except Exception:
+        return []
+
+def play_yt_track(video_id):
+    try:
+        req = urllib.request.Request(
+            f"{YTM_API_BASE}/api/play",
+            data=json.dumps({"videoId": video_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        urllib.request.urlopen(req, timeout=1.0)
+        return True
+    except Exception:
+        pass
+    url = f"https://music.youtube.com/watch?v={video_id}"
+    subprocess.Popen(["uwsm-app", "-t", "service", "-S", "both", "--", "/home/ydoucare/.local/bin/youtube-music", url])
+    return True
+
+def focus_or_launch():
+    ping_activity()
+    toggle_script = os.path.expanduser("~/.local/bin/ytm-toggle")
+    if os.path.exists(toggle_script):
+        subprocess.run([toggle_script], check=False)
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] == "status":
+        print(json.dumps(get_status()))
+        return
+
+    cmd = args[0]
+    if cmd in ("pause", "playPause", "toggle"):
+        run_player_action("PlayPause")
+    elif cmd == "play":
+        run_player_action("Play")
+    elif cmd == "next":
+        run_player_action("Next")
+    elif cmd == "previous":
+        run_player_action("Previous")
+    elif cmd == "seek" and len(args) > 1:
+        seek_player(args[1])
+    elif cmd == "volume" and len(args) > 1:
+        set_volume(args[1])
+    elif cmd == "mute":
+        toggle_mute()
+    elif cmd == "play_queue" and len(args) > 1:
+        play_queue_index(args[1])
+    elif cmd == "lyrics":
+        print(json.dumps(fetch_lyrics(force=False)))
+        return
+    elif cmd == "lyrics_refresh":
+        print(json.dumps(fetch_lyrics(force=True)))
+        return
+    elif cmd in ("focus_app", "switch_to_app", "open", "auth"):
+        focus_or_launch()
+        print(json.dumps({"success": True}))
+        return
+    elif cmd == "clear_cache":
+        cache_dir = os.path.expanduser("~/.cache/omarchy-music-lyrics")
+        if os.path.exists(cache_dir):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            os.makedirs(cache_dir, exist_ok=True)
+        if os.path.exists(MPRIS_CACHE_FILE):
+            try: os.remove(MPRIS_CACHE_FILE)
+            except Exception: pass
+        print(json.dumps({"success": True}))
+        return
+    elif cmd == "web_login":
+        subprocess.Popen(["xdg-open", "http://127.0.0.1:37284/login"])
+        print(json.dumps({"success": True}))
+        return
+    elif cmd == "search" and len(args) >= 2:
+        query = " ".join(args[1:])
+        results = search_yt(query)
+        print(json.dumps(results))
+        return
+    elif cmd in ("play_id", "play_track") and len(args) >= 2:
+        vid = args[1]
+        play_yt_track(vid)
+        print(json.dumps({"success": True, "videoId": vid}))
+        return
+    elif cmd in ("setting", "settings") and len(args) >= 3:
+        prefs = load_preferences()
+        key, val = args[1], args[2]
+        if val == "true":
+            prefs[key] = True
+        elif val == "false":
+            prefs[key] = False
+        else:
+            prefs[key] = val
+        save_preferences(prefs)
+        print(json.dumps(prefs))
+        return
+
+    print(json.dumps(get_status()))
+
+if __name__ == "__main__":
+    main()

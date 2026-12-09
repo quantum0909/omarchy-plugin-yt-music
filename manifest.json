@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "ydoucare.yt-music",
+  "name": "YouTube Music for Omarchy",
+  "version": "1.0.0",
+  "author": "ydoucare",
+  "description": "YouTube Music player drawer with MPRIS controls, queue, search, and synchronized lyrics",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "YouTube Music for Omarchy",
+    "description": "Media player drawer and MPRIS controller for YouTube Music",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

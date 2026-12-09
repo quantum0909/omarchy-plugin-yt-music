@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Ping sleep timer activity
+curl -s -X POST http://127.0.0.1:37284/api/activity >/dev/null 2>&1 || true &
+
+# YouTube Music Dropdown Popup Toggle Script for Hyprland / Omarchy
+APP_CLASS="com.github.th-ch.youtube-music"
+SPECIAL_WS="music"
+EXT_DIR="$HOME/.config/YouTube Music/extensions"
+
+# Check if youtube-music process is running
+if ! pgrep -x "youtube-music" >/dev/null 2>&1; then
+    rm -f "$HOME/.config/YouTube Music/Singleton"*
+
+    # Discover any unpacked extensions in ~/.config/YouTube Music/extensions/
+    EXT_PATHS=()
+    if [ -d "$EXT_DIR" ]; then
+        for d in "$EXT_DIR"/*; do
+            if [ -f "$d/manifest.json" ]; then
+                EXT_PATHS+=("$d")
+            fi
+        done
+    fi
+
+    UWSM_OPTS=(-t service -S both -s b)
+    CACHE_FLAGS=(--disk-cache-dir=/tmp/ytm-cache --disk-cache-size=33554432 --media-cache-size=16777216 --enable-features=VaapiVideoDecodeLinuxGL,VaapiVideoDecoder --ignore-gpu-blocklist)
+    if [ ${#EXT_PATHS[@]} -gt 0 ]; then
+        IFS=','
+        EXT_JOINED="${EXT_PATHS[*]}"
+        unset IFS
+        uwsm-app "${UWSM_OPTS[@]}" -- /home/ydoucare/.local/bin/youtube-music "${CACHE_FLAGS[@]}" "--load-extension=$EXT_JOINED"
+    else
+        uwsm-app "${UWSM_OPTS[@]}" -- /home/ydoucare/.local/bin/youtube-music "${CACHE_FLAGS[@]}"
+    fi
+
+    # Wait up to 5 seconds for window to appear
+    for _ in {1..50}; do
+        if hyprctl clients -j | jq -e ".[] | select(.class==\"$APP_CLASS\")" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+
+    # Open the special workspace dropdown
+    hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$SPECIAL_WS\")"
+    hyprctl dispatch "hl.dsp.focus({ window = \"class:$APP_CLASS\" })" || true
+    exit 0
+fi
+
+# Check if the active window is the popup
+ACTIVE_CLASS=$(hyprctl activewindow -j | jq -r '.class // empty')
+
+if [ "$ACTIVE_CLASS" = "$APP_CLASS" ]; then
+    # Currently visible and focused -> hide it
+    hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$SPECIAL_WS\")"
+else
+    # Not focused (either hidden or another window has focus)
+    SPECIAL_VISIBLE=$(hyprctl monitors -j | jq -r ".[] | .specialWorkspace.name // empty" | grep -w "special:$SPECIAL_WS" || true)
+    if [ -n "$SPECIAL_VISIBLE" ]; then
+        # Already visible on screen but not focused -> focus it
+        hyprctl dispatch "hl.dsp.focus({ window = \"class:$APP_CLASS\" })" || true
+    else
+        # Hidden -> open it and focus
+        hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$SPECIAL_WS\")"
+        hyprctl dispatch "hl.dsp.focus({ window = \"class:$APP_CLASS\" })" || true
+    fi
+fi
